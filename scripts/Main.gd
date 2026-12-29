@@ -56,6 +56,8 @@ var song_title_lbl: Label
 var hand_hint_lbl: Label
 var mode_toggle_btn: Button
 var span_toggle_btn: Button
+var hand_guide_btn: Button
+var hand_diagram: HandPlacementDiagram
 var buddy_avatar: BuddyAvatar
 var speech_lbl: Label
 var progress_bar: ProgressBar
@@ -401,12 +403,25 @@ func _build_ui() -> void:
 	span_toggle_btn.pressed.connect(_toggle_keyboard_span)
 	stage_bar.add_child(span_toggle_btn)
 
+	hand_guide_btn = _make_button("Hand Guide: ON", Color(0.24, 0.56, 0.44), 34, "Show or hide the keyboard hand placement diagram.")
+	hand_guide_btn.pressed.connect(_toggle_hand_guide)
+	stage_bar.add_child(hand_guide_btn)
+
 	var restart_btn := _make_button("Restart", Color(0.76, 0.42, 0.18), 34, "Start this song over from the beginning.")
 	restart_btn.pressed.connect(func():
 		_restart_current_song()
 		narrator.play_clip("vo_lesson_start", "Let's play from the beginning!")
 	)
 	stage_bar.add_child(restart_btn)
+
+	# Physical CT-360 Hand Placement Diagram (always visible by default, toggleable)
+	hand_diagram = HandPlacementDiagram.new()
+	hand_diagram.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hand_diagram.diagram_clicked.connect(func():
+		narrator.speak_text(hand_diagram.get_spoken_placement(), true)
+	)
+	narrator.attach_hover_voice(hand_diagram, "Physical keyboard hand placement diagram. Click to hear where to put your fingers.")
+	play_root.add_child(hand_diagram)
 
 	# Middle row: Buddy column + Note Highway
 	var mid_row := HBoxContainer.new()
@@ -949,6 +964,7 @@ func _start_song(song: Dictionary, world: Dictionary) -> void:
 	for st in song["steps"]:
 		steps.append(st)
 	highway.load_song(steps, world["accent"])
+	hand_diagram.configure_for_song(steps, world["accent"])
 
 	var lo_note := 127
 	var hi_note := 0
@@ -1004,6 +1020,7 @@ func _start_free_play() -> void:
 	)
 	speech_lbl.text = "Make your own song! Try playing C + E + G together for a C Major chord!"
 	highway.set_free_play(true, "Play any keys or chords on your keyboard!")
+	hand_diagram.configure_for_song([{"notes": [60, 62, 64, 65, 67]}], current_world.get("accent", Color(0.28, 0.72, 0.98)))
 	progress_bar.value = 100.0
 	stats_lbl.text = "Live Chord Explorer\nReal CT-360 audio passthrough ready"
 	_update_stage_visuals(last_active_notes, [], [])
@@ -1041,6 +1058,13 @@ func _apply_keyboard_span(span: String) -> void:
 	else:
 		keyboard.set_range(48, 72)  # Big Kid View C3..C5 (25 keys)
 		span_toggle_btn.text = "Keys: Kid View (C3-C5)"
+
+
+func _toggle_hand_guide() -> void:
+	hand_diagram.visible = not hand_diagram.visible
+	hand_guide_btn.text = "Hand Guide: ON" if hand_diagram.visible else "Hand Guide: OFF"
+	if hand_diagram.visible:
+		narrator.speak_text(hand_diagram.get_spoken_placement(), true)
 
 
 func _evaluate_current_step(active_notes: Array[int]) -> void:
@@ -1150,6 +1174,8 @@ func _update_stage_visuals(active_notes: Array[int], micro: Array[int], wrong: A
 			for f in st.get("fingers", []):
 				fingers.append(int(f))
 	keyboard.set_visual_state(active_notes, targets, fingers, micro, wrong)
+	if hand_diagram != null:
+		hand_diagram.set_live_notes(targets, active_notes)
 
 
 # ==============================================================================
