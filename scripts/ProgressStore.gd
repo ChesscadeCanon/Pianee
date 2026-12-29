@@ -20,6 +20,7 @@ var settings: Dictionary = {
 	"play_mode": "wait",
 	"keyboard_span": "kid",
 	"python_cmd": "python",
+	"voiceovers_enabled": true,
 }
 
 

@@ -2,7 +2,8 @@ extends Control
 
 ## Pianee — Main Controller (Godot 4.8)
 ## Kids ages 6+ edutainment piano app backed by ct360_audio_to_midi.py with
-## live real-audio passthrough and micro-tap forgiving evaluation.
+## live real-audio passthrough, micro-tap forgiving evaluation, voiceover
+## narration so reading isn't required, and live internet character portraits.
 
 const PC_KEY_TO_MIDI := {
 	# Lower row: C3..B3
@@ -17,10 +18,13 @@ var progress := ProgressStore.new()
 var evaluator := NoteEvaluator.new()
 var bridge: BridgeClient
 var synth: TestSynth
+var narrator: VoiceNarrator
+var image_fetcher: ImageFetcher
 
 var worlds: Array[Dictionary] = []
 var worlds_by_id: Dictionary = {}
 var songs: Array[Dictionary] = []
+var _avatar_registry: Dictionary = {}   # world_id -> Array[BuddyAvatar]
 
 # Active screen state
 var current_view: String = "home"  # "home", "play", "free_play", "stickers"
@@ -35,10 +39,12 @@ var clean_steps: int = 0
 var last_active_notes: Array[int] = []
 var cached_inputs: Array = []
 var cached_outputs: Array = []
+var _first_home_spoken: bool = false
 
 # UI references
 var bg_rect: ColorRect
 var top_stars_lbl: Label
+var voice_toggle_btn: Button
 var status_pill: Button
 var clip_badge: Label
 var home_scroll: ScrollContainer
@@ -89,8 +95,11 @@ func _ready() -> void:
 	evaluator.harmonic_ghost_grace_ms = int(progress.settings.get("harmonic_grace_ms", 320))
 
 	worlds = SongLibrary.get_worlds()
+	var world_ids: Array[String] = []
 	for w in worlds:
-		worlds_by_id[str(w["id"])] = w
+		var wid := str(w["id"])
+		worlds_by_id[wid] = w
+		world_ids.append(wid)
 	songs = SongLibrary.get_songs()
 	current_world = worlds[0]
 
@@ -106,9 +115,18 @@ func _ready() -> void:
 	add_child(synth)
 	synth.enabled = true
 
+	narrator = VoiceNarrator.new()
+	add_child(narrator)
+	narrator.set_enabled(bool(progress.settings.get("voiceovers_enabled", true)))
+
+	image_fetcher = ImageFetcher.new()
+	add_child(image_fetcher)
+	image_fetcher.image_ready.connect(_on_character_image_ready)
+
 	_build_ui()
 	_refresh_home_cards()
 	_refresh_stickers()
+	image_fetcher.prefetch_all(world_ids)
 	_switch_view("home")
 
 
@@ -140,7 +158,6 @@ func _process(delta: float) -> void:
 		if current_step_idx < steps.size():
 			var target_beat := highway.get_step_beat(current_step_idx)
 			if play_mode == "wait":
-				# Glide smoothly toward the waiting target step
 				var diff := target_beat - visual_beat_pos
 				if absf(diff) < 0.01:
 					visual_beat_pos = target_beat
@@ -149,7 +166,6 @@ func _process(delta: float) -> void:
 			else:
 				var bpm := float(current_song.get("bpm", 96))
 				visual_beat_pos += (bpm / 60.0) * delta
-				# In rhythm mode, gently pause if kid falls > 1.2 beats behind
 				if visual_beat_pos > target_beat + 1.1:
 					visual_beat_pos = target_beat + 1.1
 			highway.set_progress(current_step_idx, visual_beat_pos)
@@ -170,7 +186,7 @@ func _make_panel_style(bg: Color, border: Color = Color(1, 1, 1, 0.14), radius: 
 	return sb
 
 
-func _make_button(text: String, bg: Color, min_h: int = 38) -> Button:
+func _make_button(text: String, bg: Color, min_h: int = 38, hover_voice: String = "") -> Button:
 	var b := Button.new()
 	b.text = text
 	b.custom_minimum_size = Vector2(0, min_h)
@@ -179,7 +195,31 @@ func _make_button(text: String, bg: Color, min_h: int = 38) -> Button:
 	b.add_theme_stylebox_override("normal", _make_panel_style(bg, bg.lightened(0.25), 10))
 	b.add_theme_stylebox_override("hover", _make_panel_style(bg.lightened(0.12), Color.WHITE, 10))
 	b.add_theme_stylebox_override("pressed", _make_panel_style(bg.darkened(0.12), Color.WHITE, 10))
+	if not hover_voice.is_empty():
+		narrator.attach_hover_voice(b, hover_voice)
 	return b
+
+
+func _register_avatar(world_id: String, av: BuddyAvatar) -> void:
+	if not _avatar_registry.has(world_id):
+		_avatar_registry[world_id] = []
+	var arr: Array = _avatar_registry[world_id]
+	arr.append(av)
+	var tex := image_fetcher.get_texture(world_id)
+	if tex != null:
+		av.set_portrait_texture(tex)
+
+
+func _on_character_image_ready(world_id: String, tex: Texture2D) -> void:
+	if _avatar_registry.has(world_id):
+		var kept: Array = []
+		for av in _avatar_registry[world_id]:
+			if is_instance_valid(av):
+				av.set_portrait_texture(tex)
+				kept.append(av)
+		_avatar_registry[world_id] = kept
+	if buddy_avatar != null and is_instance_valid(buddy_avatar) and buddy_avatar.world_id == world_id:
+		buddy_avatar.set_portrait_texture(tex)
 
 
 func _build_ui() -> void:
@@ -218,17 +258,22 @@ func _build_ui() -> void:
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	nav.add_child(spacer)
 
-	var btn_home := _make_button("Worlds", Color(0.22, 0.44, 0.86), 36)
+	var btn_home := _make_button("Worlds", Color(0.22, 0.44, 0.86), 36, "Worlds. Pick a world and a song to play.")
 	btn_home.pressed.connect(func(): _switch_view("home"))
 	nav.add_child(btn_home)
 
-	var btn_free := _make_button("Free Play", Color(0.20, 0.62, 0.48), 36)
+	var btn_free := _make_button("Free Play", Color(0.20, 0.62, 0.48), 36, "Free Play Studio. Play any keys and explore chords!")
 	btn_free.pressed.connect(func(): _start_free_play())
 	nav.add_child(btn_free)
 
-	var btn_stickers := _make_button("Sticker Book", Color(0.68, 0.34, 0.82), 36)
+	var btn_stickers := _make_button("Sticker Book", Color(0.68, 0.34, 0.82), 36, "Sticker Book. See all the buddy stickers you unlocked!")
 	btn_stickers.pressed.connect(func(): _switch_view("stickers"))
 	nav.add_child(btn_stickers)
+
+	voice_toggle_btn = _make_button("Voice: ON", Color(0.18, 0.54, 0.72), 36)
+	voice_toggle_btn.pressed.connect(_toggle_voiceovers)
+	nav.add_child(voice_toggle_btn)
+	_update_voice_toggle_btn()
 
 	top_stars_lbl = Label.new()
 	top_stars_lbl.text = "★ 0"
@@ -243,7 +288,7 @@ func _build_ui() -> void:
 	clip_badge.add_theme_color_override("font_color", Color(1.0, 0.35, 0.35))
 	nav.add_child(clip_badge)
 
-	status_pill = _make_button("CT-360 Setup (Demo Mode)", Color(0.26, 0.32, 0.48), 36)
+	status_pill = _make_button("CT-360 Setup (Demo Mode)", Color(0.26, 0.32, 0.48), 36, "Keyboard setup for grown-ups.")
 	status_pill.pressed.connect(_open_setup_modal)
 	nav.add_child(status_pill)
 
@@ -266,11 +311,22 @@ func _build_ui() -> void:
 	home_wrap.add_theme_constant_override("separation", 12)
 	home_scroll.add_child(home_wrap)
 
+	var hero_row := HBoxContainer.new()
+	hero_row.add_theme_constant_override("separation", 10)
+	home_wrap.add_child(hero_row)
+
 	var hero := Label.new()
-	hero.text = "Pick a World & Song to Play!  (Plug in your Casiotone CT-360 in Setup, or tap keys / use A-K on your keyboard)"
+	hero.text = "Pick a World & Song to Play!  (Hover over anything to hear it read aloud)"
+	hero.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hero.add_theme_font_size_override("font_size", 15)
 	hero.add_theme_color_override("font_color", Color(0.84, 0.90, 1.0))
-	home_wrap.add_child(hero)
+	hero_row.add_child(hero)
+
+	var hear_home_btn := _make_button("Hear Welcome", Color(0.24, 0.52, 0.82), 32, "Hear the welcome instructions again.")
+	hear_home_btn.pressed.connect(func():
+		narrator.play_clip("vo_welcome_home", "Welcome to Pianee! Pick any world and tap a song to start playing.")
+	)
+	hero_row.add_child(hear_home_btn)
 
 	home_grid = GridContainer.new()
 	home_grid.columns = 3
@@ -317,7 +373,7 @@ func _build_ui() -> void:
 	stage_bar.add_theme_constant_override("separation", 10)
 	play_root.add_child(stage_bar)
 
-	var back_btn := _make_button("<- Worlds", Color(0.24, 0.30, 0.46), 34)
+	var back_btn := _make_button("<- Worlds", Color(0.24, 0.30, 0.46), 34, "Go back to Worlds.")
 	back_btn.pressed.connect(func(): _switch_view("home"))
 	stage_bar.add_child(back_btn)
 
@@ -337,16 +393,19 @@ func _build_ui() -> void:
 	sp2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	stage_bar.add_child(sp2)
 
-	mode_toggle_btn = _make_button("Mode: Wait For Me", Color(0.18, 0.56, 0.78), 34)
+	mode_toggle_btn = _make_button("Mode: Wait For Me", Color(0.18, 0.56, 0.78), 34, "Switch between Wait For Me and Play Along Beat mode.")
 	mode_toggle_btn.pressed.connect(_toggle_play_mode)
 	stage_bar.add_child(mode_toggle_btn)
 
-	span_toggle_btn = _make_button("Keys: Kid View (C3-C5)", Color(0.32, 0.42, 0.74), 34)
+	span_toggle_btn = _make_button("Keys: Kid View (C3-C5)", Color(0.32, 0.42, 0.74), 34, "Switch between big Kid View keys and full keyboard.")
 	span_toggle_btn.pressed.connect(_toggle_keyboard_span)
 	stage_bar.add_child(span_toggle_btn)
 
-	var restart_btn := _make_button("Restart", Color(0.76, 0.42, 0.18), 34)
-	restart_btn.pressed.connect(_restart_current_song)
+	var restart_btn := _make_button("Restart", Color(0.76, 0.42, 0.18), 34, "Start this song over from the beginning.")
+	restart_btn.pressed.connect(func():
+		_restart_current_song()
+		narrator.play_clip("vo_lesson_start", "Let's play from the beginning!")
+	)
 	stage_bar.add_child(restart_btn)
 
 	# Middle row: Buddy column + Note Highway
@@ -356,7 +415,7 @@ func _build_ui() -> void:
 	play_root.add_child(mid_row)
 
 	var buddy_panel := PanelContainer.new()
-	buddy_panel.custom_minimum_size = Vector2(236, 0)
+	buddy_panel.custom_minimum_size = Vector2(244, 0)
 	buddy_panel.add_theme_stylebox_override("panel", _make_panel_style(Color(0.13, 0.16, 0.29), Color(1, 1, 1, 0.15), 16))
 	mid_row.add_child(buddy_panel)
 
@@ -365,7 +424,9 @@ func _build_ui() -> void:
 	buddy_panel.add_child(buddy_vbox)
 
 	buddy_avatar = BuddyAvatar.new()
+	buddy_avatar.custom_minimum_size = Vector2(148, 148)
 	buddy_avatar.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	buddy_avatar.avatar_clicked.connect(_speak_current_lesson_help)
 	buddy_vbox.add_child(buddy_avatar)
 
 	var bubble := PanelContainer.new()
@@ -378,6 +439,10 @@ func _build_ui() -> void:
 	speech_lbl.add_theme_font_size_override("font_size", 14)
 	speech_lbl.add_theme_color_override("font_color", Color(0.98, 0.98, 1.0))
 	bubble.add_child(speech_lbl)
+
+	var hear_again_btn := _make_button("Hear Tip Again", Color(0.22, 0.56, 0.86), 34, "Hear your buddy explain this step again.")
+	hear_again_btn.pressed.connect(_speak_current_lesson_help)
+	buddy_vbox.add_child(hear_again_btn)
 
 	progress_bar = ProgressBar.new()
 	progress_bar.min_value = 0.0
@@ -455,14 +520,15 @@ func _build_ui() -> void:
 	c_btns.add_theme_constant_override("separation", 12)
 	cv.add_child(c_btns)
 
-	var again_btn := _make_button("Play Again", Color(0.20, 0.62, 0.44), 40)
+	var again_btn := _make_button("Play Again", Color(0.20, 0.62, 0.44), 40, "Play this song again!")
 	again_btn.pressed.connect(func():
 		celebration_overlay.visible = false
 		_restart_current_song()
+		narrator.play_clip("vo_lesson_start", "Let's play again!")
 	)
 	c_btns.add_child(again_btn)
 
-	var worlds_btn := _make_button("Pick Another Song", Color(0.24, 0.48, 0.88), 40)
+	var worlds_btn := _make_button("Pick Another Song", Color(0.24, 0.48, 0.88), 40, "Go back and pick another song!")
 	worlds_btn.pressed.connect(func():
 		celebration_overlay.visible = false
 		_switch_view("home")
@@ -484,7 +550,7 @@ func _build_setup_modal() -> void:
 	setup_overlay.add_child(center)
 
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(650, 560)
+	panel.custom_minimum_size = Vector2(660, 585)
 	panel.add_theme_stylebox_override("panel", _make_panel_style(Color(0.12, 0.15, 0.27), Color(0.35, 0.62, 0.98), 18))
 	center.add_child(panel)
 
@@ -496,7 +562,7 @@ func _build_setup_modal() -> void:
 	vb.add_child(hdr)
 
 	var title := Label.new()
-	title.text = "CT-360 Audio Passthrough & Detection Setup"
+	title.text = "CT-360 Audio Passthrough & Setup"
 	title.add_theme_font_size_override("font_size", 20)
 	title.add_theme_color_override("font_color", Color(1.0, 0.90, 0.38))
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -524,7 +590,7 @@ func _build_setup_modal() -> void:
 
 	python_edit = LineEdit.new()
 	python_edit.text = str(progress.settings.get("python_cmd", "python"))
-	python_edit.custom_minimum_size = Vector2(120, 32)
+	python_edit.custom_minimum_size = Vector2(110, 32)
 	launch_row.add_child(python_edit)
 
 	var launch_btn := _make_button("Launch Python Bridge", Color(0.20, 0.56, 0.88), 34)
@@ -538,6 +604,16 @@ func _build_setup_modal() -> void:
 	var ref_btn := _make_button("Refresh Devices", Color(0.28, 0.36, 0.52), 34)
 	ref_btn.pressed.connect(func(): bridge.request_devices())
 	launch_row.add_child(ref_btn)
+
+	var img_btn := _make_button("Refresh Images", Color(0.42, 0.34, 0.66), 34)
+	img_btn.pressed.connect(func():
+		var wids: Array[String] = []
+		for w in worlds:
+			wids.append(str(w["id"]))
+		image_fetcher.clear_cache_and_refetch(wids)
+		learn_status_lbl.text = "Re-fetching character portraits from the internet..."
+	)
+	launch_row.add_child(img_btn)
 
 	# Input & Output device selectors
 	var grid := GridContainer.new()
@@ -681,8 +757,48 @@ func _add_slider_row(parent: VBoxContainer, label_txt: String, lo: float, hi: fl
 
 
 # ==============================================================================
-# Navigation & Cards
+# Voiceovers & Navigation
 # ==============================================================================
+
+func _toggle_voiceovers() -> void:
+	var nxt := not narrator.enabled
+	narrator.set_enabled(nxt)
+	progress.settings["voiceovers_enabled"] = nxt
+	progress.save_data()
+	_update_voice_toggle_btn()
+	if nxt:
+		narrator.speak_text("Voiceovers are on!", true)
+
+
+func _update_voice_toggle_btn() -> void:
+	if narrator.enabled:
+		voice_toggle_btn.text = "Voice: ON"
+		voice_toggle_btn.add_theme_stylebox_override("normal", _make_panel_style(Color(0.18, 0.54, 0.72), Color(0.50, 0.86, 1.0), 10))
+	else:
+		voice_toggle_btn.text = "Voice: OFF"
+		voice_toggle_btn.add_theme_stylebox_override("normal", _make_panel_style(Color(0.32, 0.34, 0.44), Color(0.55, 0.58, 0.68), 10))
+
+
+func _speak_current_lesson_help() -> void:
+	if current_view == "free_play":
+		narrator.play_clip("vo_free_play_intro", "Welcome to Free Play Studio! Press any keys to explore music and chords!")
+		return
+	if current_song.is_empty():
+		return
+	var steps: Array = current_song["steps"]
+	if current_step_idx < steps.size():
+		var st: Dictionary = steps[current_step_idx]
+		var notes: Array = st["notes"]
+		var names: Array[String] = []
+		for n in notes:
+			names.append(SongLibrary.midi_to_letter(int(n)).replace("#", " sharp"))
+		if names.size() == 1:
+			narrator.speak_text("Press the glowing %s key!" % names[0], true)
+		else:
+			narrator.speak_text("Press %s together!" % " and ".join(names), true)
+	else:
+		narrator.repeat_last()
+
 
 func _switch_view(view_name: String) -> void:
 	current_view = view_name
@@ -694,9 +810,13 @@ func _switch_view(view_name: String) -> void:
 	if view_name == "home":
 		bg_rect.color = Color(0.09, 0.11, 0.21)
 		_refresh_home_cards()
+		if not _first_home_spoken:
+			_first_home_spoken = true
+			narrator.play_clip("vo_welcome_home", "Welcome to Pianee! Pick any world and tap a song to start playing.")
 	elif view_name == "stickers":
 		bg_rect.color = Color(0.11, 0.10, 0.22)
 		_refresh_stickers()
+		narrator.play_clip("vo_stickers_intro", "Here is your Sticker Book! Finish a song in any world to unlock its special buddy sticker.")
 
 
 func _refresh_home_cards() -> void:
@@ -720,8 +840,13 @@ func _refresh_home_cards() -> void:
 		vb.add_child(top_row)
 
 		var av := BuddyAvatar.new()
-		av.custom_minimum_size = Vector2(76, 76)
-		av.set_character(str(w["avatar"]), accent)
+		av.custom_minimum_size = Vector2(84, 84)
+		av.set_character(str(w["avatar"]), accent, wid, image_fetcher.get_texture(wid))
+		av.avatar_clicked.connect(func():
+			narrator.speak_text("%s! %s" % [str(w["name"]), str(w["cheer"])], true)
+		)
+		narrator.attach_hover_voice(av, str(w["name"]))
+		_register_avatar(wid, av)
 		top_row.add_child(av)
 
 		var info := VBoxContainer.new()
@@ -747,7 +872,8 @@ func _refresh_home_cards() -> void:
 			var sid := str(s["id"])
 			var st_count := int(progress.stars_by_song.get(sid, 0))
 			var star_txt := "★".repeat(st_count) + "☆".repeat(3 - st_count)
-			var btn := _make_button("Lv %d  %s   %s" % [int(s["level"]), str(s["title"]), star_txt], accent.darkened(0.28), 36)
+			var hover_txt := "%s, Level %d." % [str(s["title"]), int(s["level"])]
+			var btn := _make_button("Lv %d  %s   %s" % [int(s["level"]), str(s["title"]), star_txt], accent.darkened(0.28), 36, hover_txt)
 			btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			btn.pressed.connect(func(): _start_song(s, w))
 			vb.add_child(btn)
@@ -772,10 +898,17 @@ func _refresh_stickers() -> void:
 		card.add_child(vb)
 
 		var av := BuddyAvatar.new()
-		av.custom_minimum_size = Vector2(96, 96)
+		av.custom_minimum_size = Vector2(104, 104)
 		av.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-		av.set_character(str(w["avatar"]), accent)
+		av.set_character(str(w["avatar"]), accent, wid, image_fetcher.get_texture(wid))
 		av.modulate = Color.WHITE if unlocked else Color(0.35, 0.38, 0.48, 0.65)
+		av.avatar_clicked.connect(func():
+			if unlocked:
+				narrator.speak_text("%s! Unlocked from %s!" % [str(w["sticker_title"]), str(w["name"])], true)
+			else:
+				narrator.speak_text("Locked sticker. Finish a song in %s to unlock it!" % str(w["name"]), true)
+		)
+		_register_avatar(wid, av)
 		vb.add_child(av)
 
 		var t_lbl := Label.new()
@@ -800,6 +933,7 @@ func _refresh_stickers() -> void:
 func _start_song(song: Dictionary, world: Dictionary) -> void:
 	current_song = song
 	current_world = world
+	var wid := str(world["id"])
 	_switch_view("play")
 	bg_rect.color = Color(world["bg_top"]).darkened(0.25)
 
@@ -808,7 +942,7 @@ func _start_song(song: Dictionary, world: Dictionary) -> void:
 	mode_toggle_btn.visible = true
 	_update_mode_btn_label()
 
-	buddy_avatar.set_character(str(world["avatar"]), world["accent"])
+	buddy_avatar.set_character(str(world["avatar"]), world["accent"], wid, image_fetcher.get_texture(wid))
 	speech_lbl.text = str(song.get("description", "Let's play!"))
 
 	var steps: Array[Dictionary] = []
@@ -816,7 +950,6 @@ func _start_song(song: Dictionary, world: Dictionary) -> void:
 		steps.append(st)
 	highway.load_song(steps, world["accent"])
 
-	# Auto-ensure all notes in the song fit on the keyboard view
 	var lo_note := 127
 	var hi_note := 0
 	for st in steps:
@@ -829,6 +962,12 @@ func _start_song(song: Dictionary, world: Dictionary) -> void:
 		_apply_keyboard_span(str(progress.settings.get("keyboard_span", "kid")))
 
 	_restart_current_song()
+	narrator.speak_song_intro(
+		str(world["name"]),
+		str(song["title"]),
+		str(song.get("hand_hint", "")),
+		str(song.get("description", ""))
+	)
 
 
 func _restart_current_song() -> void:
@@ -854,14 +993,21 @@ func _start_free_play() -> void:
 	current_song = {}
 	song_finished = false
 	mode_toggle_btn.visible = false
+	var wid := str(current_world.get("id", "bluey"))
 	song_title_lbl.text = "Free Play Studio"
 	hand_hint_lbl.text = "Play any notes or chords — watch live chord names & rainbow sparkles!"
-	buddy_avatar.set_character(str(current_world.get("avatar", "heeler_pup")), current_world.get("accent", Color(0.28, 0.72, 0.98)))
+	buddy_avatar.set_character(
+		str(current_world.get("avatar", "heeler_pup")),
+		current_world.get("accent", Color(0.28, 0.72, 0.98)),
+		wid,
+		image_fetcher.get_texture(wid)
+	)
 	speech_lbl.text = "Make your own song! Try playing C + E + G together for a C Major chord!"
 	highway.set_free_play(true, "Play any keys or chords on your keyboard!")
 	progress_bar.value = 100.0
 	stats_lbl.text = "Live Chord Explorer\nReal CT-360 audio passthrough ready"
 	_update_stage_visuals(last_active_notes, [], [])
+	narrator.play_clip("vo_free_play_intro", "Welcome to Free Play Studio! Press any keys to see rainbow fireworks and hear your music!")
 
 
 func _toggle_play_mode() -> void:
@@ -869,6 +1015,10 @@ func _toggle_play_mode() -> void:
 	progress.settings["play_mode"] = play_mode
 	progress.save_data()
 	_update_mode_btn_label()
+	if play_mode == "wait":
+		narrator.play_clip("vo_mode_wait", "Wait For Me mode is on!")
+	else:
+		narrator.play_clip("vo_mode_rhythm", "Play Along Beat mode is on!")
 
 
 func _update_mode_btn_label() -> void:
@@ -881,6 +1031,7 @@ func _toggle_keyboard_span() -> void:
 	progress.settings["keyboard_span"] = nxt
 	progress.save_data()
 	_apply_keyboard_span(nxt)
+	narrator.play_clip("vo_keys_span", "Keyboard view updated!")
 
 
 func _apply_keyboard_span(span: String) -> void:
@@ -917,6 +1068,7 @@ func _evaluate_current_step(active_notes: Array[int]) -> void:
 		var hint := str(res["hint_text"])
 		if not hint.is_empty():
 			speech_lbl.text = hint
+			narrator.speak_nudge(hint.find("higher") >= 0)
 
 	if bool(res["step_completed"]):
 		keyboard.spawn_hit_sparkles(targets)
@@ -932,6 +1084,8 @@ func _evaluate_current_step(active_notes: Array[int]) -> void:
 		]
 		if streak >= 4:
 			speech_lbl.text = "%d in a row!! %s" % [streak, cheers[streak % cheers.size()]]
+			if streak == 5 or streak == 10:
+				narrator.play_clip("vo_cheer_streak", "Woohoo! Awesome playing!")
 		else:
 			speech_lbl.text = cheers[current_step_idx % cheers.size()]
 
@@ -966,6 +1120,7 @@ func _finish_song(total_steps: int) -> void:
 	top_stars_lbl.text = "★ %d" % progress.get_total_stars()
 	buddy_avatar.trigger_cheer()
 	speech_lbl.text = str(current_world.get("cheer", "Hooray!! You finished the song!"))
+	narrator.play_clip("vo_song_complete", "Hooray! You finished the song! What a superstar piano player!")
 
 	celeb_title_lbl.text = "Song Complete!"
 	celeb_stars_lbl.text = "★ ".repeat(stars) + "☆ ".repeat(3 - stars)
@@ -1024,6 +1179,8 @@ func _on_notes_state_updated(active_notes: Array[int], rms_db: float, is_clippin
 			highway.set_free_play(true, chord_name)
 			keyboard.spawn_hit_sparkles(active_notes)
 			buddy_avatar.trigger_cheer()
+			if active_notes.size() >= 2:
+				narrator.speak_chord(chord_name)
 		else:
 			highway.set_free_play(true, "Play any keys or chords on your keyboard!")
 		_update_stage_visuals(active_notes, [], [])
@@ -1040,7 +1197,6 @@ func _on_bridge_connected_changed(connected: bool) -> void:
 
 
 func _on_audio_running_changed(running: bool, status: String) -> void:
-	# Strictly silence Demo Synth whenever real CT-360 audio is running!
 	synth.enabled = not running
 	if running:
 		synth.all_notes_off()
@@ -1100,6 +1256,7 @@ func _on_learn_tone_finished(_ok: bool, message: String) -> void:
 func _open_setup_modal() -> void:
 	setup_overlay.visible = true
 	bridge.request_devices()
+	narrator.play_clip("vo_setup_intro", "Here is the keyboard setup for grown-ups.")
 
 
 func _collect_bridge_config() -> Dictionary:
