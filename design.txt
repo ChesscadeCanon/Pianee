@@ -1,0 +1,3 @@
+Pianee
+
+A fun edutainment app for teaching piano to kids ages 6 and up. Uses ct360_audio_to_midi as a backend to test student correctness, discounting micro-taps on wrong notes because of the imperfectness of the audio-to-MIDI translation. For the same reason, plays the actual audio coming from the device for the user rather than playing the MIDI notes. May feature songs or characters from Paw Patrol, Bluey, Mr. Rogers'/Daniel Tiger's Neighborhood, Ms. Rachel, My Little Pony, K-Pop Demon Hunters, Sonic the Hedgehog, Super Mario Bros., or the Elephant and Piggie books.

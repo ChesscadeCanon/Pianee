@@ -1,0 +1,12 @@
+# Godot engine binary & generated cache
+Godot_v4.8-stable_mono_win64/
+.godot/
+*.translation
+
+# .NET / C# & Visual Studio build outputs
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.exe
